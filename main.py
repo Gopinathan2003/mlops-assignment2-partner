@@ -7,6 +7,9 @@ import os
 import requests
 import uuid
 from datetime import datetime
+import mimetypes
+from io import BytesIO
+from gtts import gTTS
 
 
 # ----------------------
@@ -64,6 +67,7 @@ TTS_FALLBACK_MODELS = [
 ]
 # Some TTS models expect "inputs", others "text_inputs"
 TTS_PAYLOAD_KEYS = ("inputs", "text_inputs")
+ENABLE_GTTS_FALLBACK = os.getenv("ENABLE_GTTS_FALLBACK", "true").lower() == "true"
 SPEECH_OUTPUT_DIR = os.getenv("SPEECH_OUTPUT_DIR", "speech_outputs")
 os.makedirs(SPEECH_OUTPUT_DIR, exist_ok=True)
 
@@ -91,6 +95,7 @@ async def text_to_speech(request: TTSRequest):
     errors = []
     selected_model = None
     audio_bytes = None
+    output_extension = "wav"
 
     for model in candidate_models:
         model_error = None
@@ -103,6 +108,7 @@ async def text_to_speech(request: TTSRequest):
                     r.raise_for_status()
                     audio_bytes = r.content
                     selected_model = model
+                    output_extension = "wav"
                     break
                 except requests.HTTPError as e:
                     status_code = e.response.status_code if e.response is not None else "unknown"
@@ -121,18 +127,32 @@ async def text_to_speech(request: TTSRequest):
             break
 
     if audio_bytes is None or selected_model is None:
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                "TTS upstream failed for all configured models. "
-                f"Attempted: {', '.join(candidate_models)}. "
-                f"Errors: {'; '.join(errors)}. "
-                "Set TTS_MODEL and optionally TTS_FALLBACK_MODELS to valid Hugging Face TTS models."
-            ),
-        )
+        if ENABLE_GTTS_FALLBACK:
+            try:
+                # gTTS writes directly to file-like object; use BytesIO for in-memory bytes.
+                audio_buffer = BytesIO()
+                tts = gTTS(text=request.text, lang="en")
+                tts.write_to_fp(audio_buffer)
+                audio_bytes = audio_buffer.getvalue()
+                selected_model = "gtts-fallback"
+                output_extension = "mp3"
+            except Exception as e:
+                errors.append(f"gtts-fallback: {str(e)}")
+
+        if audio_bytes is None or selected_model is None:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "TTS upstream failed for all configured models. "
+                    f"Attempted: {', '.join(candidate_models)}. "
+                    f"Errors: {'; '.join(errors)}. "
+                    "Set TTS_MODEL and optionally TTS_FALLBACK_MODELS to valid Hugging Face TTS models, "
+                    "or enable gTTS fallback."
+                ),
+            )
 
     safe_voice = "".join(c for c in request.voice if c.isalnum() or c in ("-", "_")).strip() or "default"
-    file_name = f"{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{safe_voice}_{uuid.uuid4().hex[:8]}.wav"
+    file_name = f"{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{safe_voice}_{uuid.uuid4().hex[:8]}.{output_extension}"
     file_path = os.path.join(SPEECH_OUTPUT_DIR, file_name)
 
     with open(file_path, "wb") as f:
@@ -153,7 +173,8 @@ async def get_tts_file(file_name: str):
     file_path = os.path.join(SPEECH_OUTPUT_DIR, file_name)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="Audio file not found")
-    return FileResponse(file_path, media_type="audio/wav", filename=file_name)
+    media_type, _ = mimetypes.guess_type(file_path)
+    return FileResponse(file_path, media_type=media_type or "application/octet-stream", filename=file_name)
 
 if __name__ == "__main__":
     import uvicorn
