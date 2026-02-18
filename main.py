@@ -57,10 +57,13 @@ async def extract_entities(request: NERRequest):
 # ----------------------
 
 HF_API_KEY = os.getenv("HF_API_KEY") # Optional for higher rate limits
-TTS_MODEL = os.getenv("TTS_MODEL", "microsoft/speecht5_tts")
+# microsoft/speecht5_tts returns HTTP 410 on free Inference API; use a model that is still available
+TTS_MODEL = os.getenv("TTS_MODEL", "suno/bark")
 TTS_FALLBACK_MODELS = [
-    m.strip() for m in os.getenv("TTS_FALLBACK_MODELS", "").split(",") if m.strip()
+    m.strip() for m in os.getenv("TTS_FALLBACK_MODELS", "microsoft/speecht5_tts,facebook/mms-tts-eng").split(",") if m.strip()
 ]
+# Some TTS models expect "inputs", others "text_inputs"
+TTS_PAYLOAD_KEYS = ("inputs", "text_inputs")
 SPEECH_OUTPUT_DIR = os.getenv("SPEECH_OUTPUT_DIR", "speech_outputs")
 os.makedirs(SPEECH_OUTPUT_DIR, exist_ok=True)
 
@@ -69,13 +72,16 @@ class TTSRequest(BaseModel):
     voice: str = "default" # some model support voice embedding
 
 
+# Hugging Face Inference API base URLs (router may have different model availability)
+HF_INFERENCE_BASES = (
+    "https://api-inference.huggingface.co/models",
+    "https://router.huggingface.co/hf-inference/models",
+)
+
+
 @app.post("/tts")
 async def text_to_speech(request: TTSRequest):
     headers = {"Authorization": f"Bearer {HF_API_KEY}"} if HF_API_KEY else {}
-
-    payload = {
-        "inputs": request.text, # "voice": some models need speaker embedding
-    }
 
     candidate_models = []
     for model in [TTS_MODEL, *TTS_FALLBACK_MODELS]:
@@ -87,18 +93,32 @@ async def text_to_speech(request: TTSRequest):
     audio_bytes = None
 
     for model in candidate_models:
-        hf_url = f"https://api-inference.huggingface.co/models/{model}"
-        try:
-            r = requests.post(hf_url, headers=headers, json=payload, timeout=60)
-            r.raise_for_status()
-            audio_bytes = r.content
-            selected_model = model
+        model_error = None
+        for base in HF_INFERENCE_BASES:
+            hf_url = f"{base}/{model}"
+            for key in TTS_PAYLOAD_KEYS:
+                payload = {key: request.text}
+                try:
+                    r = requests.post(hf_url, headers=headers, json=payload, timeout=60)
+                    r.raise_for_status()
+                    audio_bytes = r.content
+                    selected_model = model
+                    break
+                except requests.HTTPError as e:
+                    status_code = e.response.status_code if e.response is not None else "unknown"
+                    model_error = f"{model}: HTTP {status_code}"
+                    if status_code == 410:
+                        break
+                except requests.RequestException as e:
+                    model_error = f"{model}: {str(e)}"
+            if audio_bytes is not None:
+                break
+            if model_error and "410" in model_error:
+                break
+        if model_error:
+            errors.append(model_error)
+        if audio_bytes is not None:
             break
-        except requests.HTTPError as e:
-            status_code = e.response.status_code if e.response is not None else "unknown"
-            errors.append(f"{model}: HTTP {status_code}")
-        except requests.RequestException as e:
-            errors.append(f"{model}: {str(e)}")
 
     if audio_bytes is None or selected_model is None:
         raise HTTPException(
