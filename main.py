@@ -58,6 +58,9 @@ async def extract_entities(request: NERRequest):
 
 HF_API_KEY = os.getenv("HF_API_KEY") # Optional for higher rate limits
 TTS_MODEL = os.getenv("TTS_MODEL", "microsoft/speecht5_tts")
+TTS_FALLBACK_MODELS = [
+    m.strip() for m in os.getenv("TTS_FALLBACK_MODELS", "").split(",") if m.strip()
+]
 SPEECH_OUTPUT_DIR = os.getenv("SPEECH_OUTPUT_DIR", "speech_outputs")
 os.makedirs(SPEECH_OUTPUT_DIR, exist_ok=True)
 
@@ -68,30 +71,45 @@ class TTSRequest(BaseModel):
 
 @app.post("/tts")
 async def text_to_speech(request: TTSRequest):
-    hf_url = f"https://api-inference.huggingface.co/models/{TTS_MODEL}"
     headers = {"Authorization": f"Bearer {HF_API_KEY}"} if HF_API_KEY else {}
 
     payload = {
         "inputs": request.text, # "voice": some models need speaker embedding
     }
 
-    try:
-        r = requests.post(hf_url, headers=headers, json=payload, timeout=60)
-        r.raise_for_status()
-        audio_bytes = r.content
-    except requests.HTTPError as e:
-        status_code = e.response.status_code if e.response is not None else 500
-        if status_code == 410:
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    f"TTS failed: model '{TTS_MODEL}' is unavailable (HTTP 410 Gone). "
-                    "Set env TTS_MODEL to a currently available Hugging Face TTS model."
-                ),
-            )
-        raise HTTPException(status_code=500, detail=f"TTS failed: {str(e)}")
-    except requests.RequestException as e:
-        raise HTTPException(status_code=500, detail=f"TTS failed: {str(e)}")
+    candidate_models = []
+    for model in [TTS_MODEL, *TTS_FALLBACK_MODELS]:
+        if model and model not in candidate_models:
+            candidate_models.append(model)
+
+    errors = []
+    selected_model = None
+    audio_bytes = None
+
+    for model in candidate_models:
+        hf_url = f"https://api-inference.huggingface.co/models/{model}"
+        try:
+            r = requests.post(hf_url, headers=headers, json=payload, timeout=60)
+            r.raise_for_status()
+            audio_bytes = r.content
+            selected_model = model
+            break
+        except requests.HTTPError as e:
+            status_code = e.response.status_code if e.response is not None else "unknown"
+            errors.append(f"{model}: HTTP {status_code}")
+        except requests.RequestException as e:
+            errors.append(f"{model}: {str(e)}")
+
+    if audio_bytes is None or selected_model is None:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "TTS upstream failed for all configured models. "
+                f"Attempted: {', '.join(candidate_models)}. "
+                f"Errors: {'; '.join(errors)}. "
+                "Set TTS_MODEL and optionally TTS_FALLBACK_MODELS to valid Hugging Face TTS models."
+            ),
+        )
 
     safe_voice = "".join(c for c in request.voice if c.isalnum() or c in ("-", "_")).strip() or "default"
     file_name = f"{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{safe_voice}_{uuid.uuid4().hex[:8]}.wav"
@@ -102,7 +120,7 @@ async def text_to_speech(request: TTSRequest):
 
     return {
         "message": "Speech generated and saved",
-        "model": TTS_MODEL,
+        "model": selected_model,
         "voice": request.voice,
         "file_name": file_name,
         "file_path": file_path,
